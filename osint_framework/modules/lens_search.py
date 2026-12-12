@@ -92,6 +92,11 @@ class LensSearchModule:
                 progress(f"[lens_search] ERROR — {err}")
             return {"results": results, "attempted": attempted}
 
+        if isinstance(data, dict) and data.get("_local_error"):
+            attempted.append(AttemptedQuery(module=self.name, engine=self.engine, query=url,
+                status="error", error_message=str(data.get("_local_error"))))
+            return {"results": results, "attempted": attempted}
+
         raw_items = self.client.extract_items(
             data,
             keys=[
@@ -131,7 +136,7 @@ class LensSearchModule:
             results.append(
                 OSINTResult.from_serpapi(
                     item,
-                    engine=self.engine,
+                    engine=str(data.get("_provider") or self.engine),
                     query=url,
                     module=module_tag,
                     position=i,

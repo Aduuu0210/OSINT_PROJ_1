@@ -108,6 +108,7 @@ class MapsSearchModule:
         batch = self.client.batch_search(param_list, progress_callback=_cb)
 
         for params, data, err in batch:
+            err = err or (data.get("_local_error") if isinstance(data, dict) else None)
             query = str(params.get("q") or "")
             t0 = time.monotonic()
 
@@ -115,7 +116,7 @@ class MapsSearchModule:
                 attempted.append(
                     AttemptedQuery(
                         module=self.name,
-                        engine=self.engine,
+                        engine=str(data.get("_provider") or self.engine),
                         query=query,
                         status="error",
                         error_message=str(err),
@@ -127,29 +128,20 @@ class MapsSearchModule:
                 data, keys=["local_results", "place_results"]
             )
 
-            # Maps results often put the match in title/address/phone —
-            # still enforce is_valid_hit against the original target.
-            valid = []
-            for item in raw_items:
-                if is_valid_hit(target, item):
-                    valid.append(item)
-                else:
-                    # Secondary: if the query itself was the phone/address and
-                    # Maps returned a structured place, accept when phone or
-                    # address field is present (high confidence structured hit).
-                    if item.get("phone") or item.get("address") or item.get("gps_coordinates"):
-                        # Require at least one field containing a target token
-                        if is_valid_hit(target, item):
-                            valid.append(item)
-                        elif target_type in {"phone", "address"} or self._looks_phone(target) or self._looks_address(target):
-                            # Structured place result for a phone/address query is high-signal
-                            valid.append(item)
+            # Structured location fields are useful only when they explicitly
+            # contain the target. Query terms / GPS presence alone are not proof.
+            valid = [item for item in raw_items if is_valid_hit(target, item)]
+            if logger.isEnabledFor(logging.DEBUG):
+                for item in raw_items:
+                    if item not in valid:
+                        logger.debug("Filtered map candidate name=%r address=%r: target not explicit",
+                                     item.get("title") or item.get("name"), item.get("address"))
 
             for i, item in enumerate(valid, start=1):
                 results.append(
                     OSINTResult.from_serpapi(
                         item,
-                        engine=self.engine,
+                        engine=str(data.get("_provider") or self.engine),
                         query=query,
                         module=self.name,
                         position=i,
@@ -160,7 +152,7 @@ class MapsSearchModule:
             attempted.append(
                 AttemptedQuery(
                     module=self.name,
-                    engine=self.engine,
+                    engine=str(data.get("_provider") or self.engine),
                     query=query,
                     status="empty" if no_results else "ok",
                     result_count=len(raw_items),

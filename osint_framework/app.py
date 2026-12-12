@@ -45,11 +45,13 @@ try:
     from osint_framework.analytics import detect_target_type
     from osint_framework.main import run_investigation
     from osint_framework.models import InvestigationReport
+    from osint_framework.reporting_resources import REPORTING_RESOURCES
 except ModuleNotFoundError:
     try:
         from analytics import detect_target_type  # type: ignore
         from main import run_investigation  # type: ignore
         from models import InvestigationReport  # type: ignore
+        from reporting_resources import REPORTING_RESOURCES  # type: ignore
     except ModuleNotFoundError as _imp_err:
         st.set_page_config(page_title="OSINT Framework — Import Error", layout="wide")
         st.error(
@@ -75,7 +77,7 @@ except ModuleNotFoundError:
 # ---------------------------------------------------------------------------
 
 st.set_page_config(
-    page_title="OSINT Framework | SerpApi",
+    page_title="OSINT Framework | Public-source OSINT",
     page_icon="🕵️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -186,6 +188,7 @@ def _init_state() -> None:
         "running": False,
         "exports": {},
         "api_key": os.environ.get("SERPAPI_API_KEY")
+        or os.environ.get("SERPAPI_KEY")
         or os.environ.get("SERP_API_KEY")
         or "",
         "hibp_api_key": os.environ.get("HIBP_API_KEY")
@@ -210,7 +213,7 @@ with st.sidebar:
         "SerpApi API Key",
         value=st.session_state["api_key"],
         type="password",
-        help="Get a key at https://serpapi.com/ — also reads SERPAPI_API_KEY env var.",
+        help="Optional provider key. Without it the app uses the local DuckDuckGo HTML search fallback; also reads SERPAPI_API_KEY.",
         placeholder="serp_xxxxxxxx",
     )
     st.session_state["api_key"] = api_key
@@ -277,15 +280,23 @@ with st.sidebar:
     st.markdown("### ⚡ Performance")
     max_workers = st.slider("Concurrent workers", 1, 8, 4)
     num_per_query = st.slider("Results per query", 5, 20, 10)
+    scan_depth = st.selectbox("Scan depth", ["quick", "standard", "deep"], index=1,
+                              help="Quick prioritizes speed; deep adds document queries and bounded pagination.")
+    search_mode = st.selectbox("Search provider order", ["auto", "serpapi_first", "local_first", "local_only"], index=0)
     include_visuals = st.checkbox("Generate graph + map", value=True)
 
     st.markdown("---")
     run_clicked = st.button("🚀 Run Investigation", type="primary", use_container_width=True)
 
+    with st.expander("🚨 Reporting & Law Enforcement Resources"):
+        st.caption("For authorized investigations. Preserve source URLs and timestamps; report emergencies to local authorities.")
+        for resource in REPORTING_RESOURCES:
+            st.markdown(f"**{resource['scope']} · {resource['agency']}**  \n{resource['purpose']}  \n[Official channel]({resource['url']}) · {resource['contact']}")
+
     st.markdown(
         "<div style='color:#6b7a94;font-size:0.75rem;margin-top:1.5rem;'>"
-        "All data sourced exclusively via <b>SerpApi</b>. "
-        "Hits without an exact target match are discarded."
+        "SerpApi is optional; local public search is used as a fallback. "
+        "Search results are leads, not proof. Verify source context before escalation."
         "</div>",
         unsafe_allow_html=True,
     )
@@ -299,8 +310,8 @@ st.markdown(
     """
     <div class="hero">
       <h1>🕵️ OSINT Framework</h1>
-      <p>Multi-engine SerpApi intelligence · Anti-false-positive filtering ·
-         Threat scoring · STIX 2.1 enterprise export</p>
+      <p>Multi-provider public-source intelligence · Conservative hit verification ·
+         Entity mapping · STIX 2.1 export</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -335,16 +346,7 @@ def _failed_query_counts(rep: InvestigationReport) -> tuple:
 
 
 if run_clicked:
-    if not api_key:
-        st.error(
-            "**SerpApi API key is required.**\n\n"
-            "1. Get a free key at https://serpapi.com/dashboard\n"
-            "2. Paste it into the **SerpApi API Key** field in the sidebar, "
-            "*or* set it once for your shell with "
-            "`export SERPAPI_API_KEY=\"your_key\"` and restart the dashboard.\n\n"
-            "See the **Quick start** section of `README.md`."
-        )
-    elif not target and not image_url:
+    if not target and not image_url:
         st.error(
             "**Nothing to investigate yet.** Enter a target in the sidebar — "
             "an email (`suspect@example.com`), a phone number "
@@ -395,6 +397,8 @@ if run_clicked:
                     image_url=image_url or None,
                     max_workers=max_workers,
                     num_per_query=num_per_query,
+                    scan_depth=scan_depth,
+                    search_mode=search_mode,
                     progress_callback=progress_cb,
                     export=True,
                     include_visuals=include_visuals,
@@ -507,7 +511,7 @@ with tab_results:
                 "No validated records — but this is **not** a clean result: "
                 f"{_failed} of {_total} queries failed, so most engines "
                 "never returned data. Check the **Queries** tab for the errors "
-                "(usually an invalid API key or exhausted quota) and re-run."
+                "(provider/network failure or unsupported lookup) and re-run."
             )
         else:
             st.warning(
@@ -535,6 +539,10 @@ with tab_results:
                         "Lat": r.latitude,
                         "Lon": r.longitude,
                         "Date": r.date,
+                        "Confidence": r.confidence,
+                        "Verification": r.verification_status,
+                        "Novelty": r.novelty,
+                        "Verification notes": "; ".join(r.verification_reasons),
                     }
                 )
             df = pd.DataFrame(rows)
@@ -551,7 +559,25 @@ with tab_entities:
             import pandas as pd
 
             edf = pd.DataFrame([e.to_dict() for e in report.entities])
-            st.dataframe(edf, use_container_width=True, height=360)
+            st.dataframe(edf, use_container_width=True, height=300)
+            st.markdown("#### Mapped intelligence by category")
+            categories = {
+                "Contact & identifiers": {"email", "phone", "ip", "domain", "social", "btc", "eth", "xmr"},
+                "Locations & coordinates": {"location", "location_clue", "coordinates", "metadata_location"},
+                "Dates & documents": {"date", "document_date", "public_document"},
+            }
+            for label, types in categories.items():
+                grouped = [e for e in report.entities if e.entity_type in types]
+                if grouped:
+                    with st.expander(f"{label} ({len(grouped)})"):
+                        for entity in grouped:
+                            st.markdown(
+                                f"**{entity.entity_type}:** `{entity.value}` · "
+                                f"confidence {entity.confidence:.2f}  "
+                                f"[source]({entity.source_link})"
+                            )
+                            if entity.context:
+                                st.caption(entity.context)
         except Exception:
             for e in report.entities:
                 st.markdown(f"- `{e.entity_type}` **{e.value}** — {e.context}")

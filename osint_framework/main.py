@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CLI entry point for the SerpApi-powered OSINT Framework.
+CLI entry point for the multi-provider OSINT Framework (SerpApi is optional).
 
 Examples
 --------
@@ -49,6 +49,8 @@ try:
     )
     from .reporter import export_all
     from .serpapi_client import SerpApiClient, SerpApiError
+    from .verification import verify_report
+    from .reporting_resources import REPORTING_RESOURCES
 except (ImportError, SystemError):
     try:
         from osint_framework.analytics import analyze_report, detect_target_type
@@ -59,6 +61,8 @@ except (ImportError, SystemError):
         )
         from osint_framework.reporter import export_all
         from osint_framework.serpapi_client import SerpApiClient, SerpApiError
+        from osint_framework.verification import verify_report
+        from osint_framework.reporting_resources import REPORTING_RESOURCES
     except ImportError:
         if str(_PKG_DIR) not in sys.path:
             sys.path.insert(0, str(_PKG_DIR))
@@ -70,6 +74,8 @@ except (ImportError, SystemError):
         )
         from reporter import export_all  # type: ignore
         from serpapi_client import SerpApiClient, SerpApiError  # type: ignore
+        from verification import verify_report  # type: ignore
+        from reporting_resources import REPORTING_RESOURCES  # type: ignore
 
 LOG_FORMAT = "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"
 
@@ -119,6 +125,8 @@ def run_investigation(
     image_url: Optional[str] = None,
     max_workers: int = 4,
     num_per_query: int = 10,
+    scan_depth: str = "standard",
+    search_mode: Optional[str] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
     export: bool = True,
     output_dir: Optional[str] = None,
@@ -148,10 +156,15 @@ def run_investigation(
         target_type = detect_target_type(image_url or target)
 
     client = SerpApiClient(api_key=api_key, max_workers=max_workers)
+    if search_mode in {"auto", "serpapi_first", "local_first", "local_only"}:
+        client.search_mode = search_mode
 
     report = InvestigationReport(target=target, target_type=target_type)
     report.metadata["image_url"] = image_url
     report.metadata["max_workers"] = max_workers
+    report.metadata["scan_depth"] = scan_depth if scan_depth in {"quick", "standard", "deep"} else "standard"
+    report.metadata["search_mode"] = getattr(client, "search_mode", "auto")
+    report.metadata["reporting_resources"] = REPORTING_RESOURCES
 
     # Resolve module list
     if not modules:
@@ -178,6 +191,7 @@ def run_investigation(
                 target,
                 target_type=target_type,
                 num_per_query=num_per_query,
+                depth=report.metadata["scan_depth"],
                 progress=progress,
             )
             report.results.extend(out["results"])
@@ -242,14 +256,33 @@ def run_investigation(
     progress(
         f"Search phase complete — raw retained rows={len(report.results)} "
         f"(pre-dedup), queries={len(report.attempted_queries)}, "
-        f"api_calls={client.call_count}"
+        f"api_calls={getattr(client, 'call_count', 0)} "
+        f"local_search_calls={getattr(client, 'local_call_count', 0)}"
+    )
+
+    # Normalize, score relevance, flag prior sightings, then compute analytics.
+    progress("Cross-checking relevance and prior hits…")
+    verification_summary = verify_report(report, store_dir=os.environ.get("OSINT_HISTORY_DIR"))
+    report.metadata["verification"] = verification_summary
+    for hit in report.results:
+        logger.debug("Candidate %s confidence=%.2f status=%s novelty=%s reasons=%s",
+                     hit.link, hit.confidence, hit.verification_status, hit.novelty,
+                     "; ".join(hit.verification_reasons))
+    for item in verification_summary.get("filtered_candidates", []):
+        logger.debug("Filtered candidate %s status=%s reason=%s",
+                     item.get("link"), item.get("status"), item.get("reason"))
+    progress(
+        f"Verification: {verification_summary['new_hits']} new, "
+        f"{verification_summary['seen_previously']} previously seen, "
+        f"{verification_summary['duplicates_filtered']} duplicates/false positives filtered"
     )
 
     # Analytics
     progress("Running entity extraction + threat scoring…")
     analyze_report(report)
     report.finalize()
-    report.metadata["api_calls"] = client.call_count
+    report.metadata["api_calls"] = getattr(client, "call_count", 0)
+    report.metadata["local_search_calls"] = getattr(client, "local_call_count", 0)
     report.metadata["deduped_hits"] = len(report.deduplicated_results())
 
     # ------------------------------------------------------------------
@@ -326,7 +359,7 @@ def run_investigation(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="osint-framework",
-        description="SerpApi-powered OSINT Framework — multi-engine, anti-FP, enterprise reporting.",
+        description="Multi-provider OSINT framework — conservative verification and traceable reporting.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -337,9 +370,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--api-key",
-        default=os.environ.get("SERPAPI_API_KEY") or os.environ.get("SERP_API_KEY"),
-        help="SerpApi API key (or set SERPAPI_API_KEY).",
+        default=os.environ.get("SERPAPI_API_KEY") or os.environ.get("SERPAPI_KEY") or os.environ.get("SERP_API_KEY"),
+        help="Optional SerpApi key (or set SERPAPI_API_KEY); local search is used without it.",
     )
+    p.add_argument("--search-mode", choices=["auto", "serpapi_first", "local_first", "local_only"],
+                   default=os.environ.get("OSINT_SEARCH_MODE", "auto"),
+                   help="Provider preference; all modes fall back safely except local_only.")
+    p.add_argument("--depth", choices=["quick", "standard", "deep"], default="standard",
+                   help="Local/web dork scan range. Deep adds public-document variants and bounded pagination.")
     p.add_argument(
         "--modules",
         default="web,news,maps",
@@ -430,16 +468,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
-    if not args.api_key:
-        print(
-            "Error: SerpApi API key required.\n"
-            "  1. Get a free key at https://serpapi.com/dashboard\n"
-            '  2. export SERPAPI_API_KEY="your_key"   (or pass --api-key)\n\n'
-            "  See the Quick start section of README.md.",
-            file=sys.stderr,
-        )
-        return 2
-
     modules = [m.strip() for m in (args.modules or "").split(",") if m.strip()]
 
     try:
@@ -451,6 +479,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             image_url=args.image_url,
             max_workers=args.max_workers,
             num_per_query=args.num,
+            scan_depth=args.depth,
+            search_mode=args.search_mode,
             export=not args.no_export,
             output_dir=args.output_dir,
             include_visuals=not args.no_visuals,
@@ -484,7 +514,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         for err in (report.metadata.get("errors") or [])[:3]:
             print(f"   ! {err}")
         print(
-            " Fix the cause (usually an invalid key or exhausted quota) and re-run.\n"
+            " Fix the provider/network issue and re-run.\n"
             " See the Troubleshooting section of README.md."
         )
     print("=" * 64 + "\n")
