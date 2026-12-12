@@ -1,8 +1,8 @@
 """
 Data models and the anti-false-positive filter for the OSINT framework.
 
-Every SerpApi hit MUST pass ``is_valid_hit`` before it is retained. This is the
-single most important guardrail against noisy / irrelevant results.
+Every search-provider hit MUST pass ``is_valid_hit`` before it is retained.
+The later verification stage adds confidence, duplicate and prior-hit checks.
 """
 
 from __future__ import annotations
@@ -89,86 +89,53 @@ def _target_variants(target: str) -> List[str]:
 
 
 def is_valid_hit(target: str, result_dict: Dict[str, Any]) -> bool:
-    """
-    Strict anti-false-positive gate.
+    """Conservative identity gate; do not treat email fragments/domains as identity.
 
-    Returns True **only** when the exact target string (case-insensitive), or a
-    high-confidence variant of it, appears in the result's title, snippet,
-    link/URL, or other common SerpApi text fields.
-
-    Any result that fails this check MUST be discarded.
+    Names/handles must match as whole tokens or phrases. Email and phone targets
+    require their complete identifier (formatted phone variants are normalized).
+    Search queries themselves are deliberately excluded from evidence fields.
     """
     if not target or not isinstance(result_dict, dict):
         return False
-
-    variants = _target_variants(target)
-    if not variants:
-        return False
-
-    # Collect all searchable text fields from a SerpApi organic / maps / news / lens result
-    fields_to_scan = [
-        "title",
-        "snippet",
-        "snippet_highlighted_words",
-        "link",
-        "url",
-        "displayed_link",
-        "source",
-        "description",
-        "address",
-        "phone",
-        "website",
-        "name",
-        "query",
-        "thumbnail",
-        "favicon",
-        "rich_snippet",
-    ]
-
+    text_fields = ("title", "snippet", "description", "name", "address", "phone",
+                   "link", "url", "displayed_link", "source", "rich_snippet")
     chunks: List[str] = []
-    for key in fields_to_scan:
+    for key in text_fields:
         val = result_dict.get(key)
-        if val is None:
-            continue
-        if isinstance(val, list):
-            chunks.extend(str(x) for x in val if x)
-        elif isinstance(val, dict):
-            # Flatten one level (e.g. rich_snippet)
-            for sub in val.values():
-                if isinstance(sub, (str, int, float)):
-                    chunks.append(str(sub))
-                elif isinstance(sub, list):
-                    chunks.extend(str(x) for x in sub if x)
-        else:
+        if isinstance(val, dict):
+            chunks.extend(str(x) for x in val.values() if isinstance(x, (str, int, float)))
+        elif isinstance(val, list):
+            chunks.extend(str(x) for x in val if isinstance(x, (str, int, float)))
+        elif val:
             chunks.append(str(val))
-
-    # Also scan nested gps_coordinates / extensions if present
-    for nested_key in ("gps_coordinates", "extensions", "about_this_result", "detected_extensions"):
-        nested = result_dict.get(nested_key)
-        if isinstance(nested, dict):
-            for v in nested.values():
-                if v is not None:
-                    chunks.append(str(v))
-        elif isinstance(nested, list):
-            chunks.extend(str(x) for x in nested if x)
-
     haystack = _normalize(" ".join(chunks))
-    if not haystack:
+    raw_target = target.strip()
+
+    if re.fullmatch(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", raw_target):
+        # A domain/local part alone is not proof of an account match.
+        return bool(re.search(rf"(?<![a-z0-9._%+\-]){re.escape(raw_target.lower())}(?![a-z0-9._%+\-])", haystack))
+    digits = re.sub(r"\D", "", raw_target)
+    if len(digits) >= 7:
+        candidates = re.findall(r"(?<!\d)\+?\d[\d\s().-]{5,}\d(?!\d)", " ".join(chunks))
+        wanted = digits[-10:] if len(digits) > 10 else digits
+        for candidate in candidates:
+            candidate_digits = re.sub(r"\D", "", candidate)
+            if candidate_digits == digits or (len(candidate_digits) >= 10 and candidate_digits[-10:] == wanted):
+                return True
         return False
 
-    for variant in variants:
-        # Exact substring match (case-insensitive via normalize)
-        if variant in haystack:
-            return True
-        # Word-boundary aware match for short alphanumeric tokens to avoid
-        # partial collisions (e.g. "ann" inside "annual")
-        if len(variant) <= 3 and variant.isalnum():
-            if re.search(rf"(?<![a-z0-9]){re.escape(variant)}(?![a-z0-9])", haystack):
-                return True
-        elif variant in haystack:
-            return True
-
-    return False
+    phrase = _normalize(raw_target.lstrip("@"))
+    if not phrase:
+        return False
+    if phrase.startswith("http"):
+        return phrase in _normalize(" ".join(chunks))
+    # For @handles, an email local-part alone is not a profile match.
+    match_haystack = re.sub(r"\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b", " ", haystack) if raw_target.startswith("@") else haystack
+    if len(phrase) <= 3 and phrase.isalnum():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", match_haystack))
+    # Handles and names: punctuation/space tolerant but boundary-aware.
+    pattern = re.escape(phrase).replace(r"\ ", r"[\s._-]+")
+    return bool(re.search(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])", match_haystack))
 
 
 def filter_valid_hits(target: str, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -205,6 +172,10 @@ class OSINTResult:
     longitude: Optional[float] = None
     rating: Optional[float] = None
     date: str = ""
+    confidence: float = 0.0
+    verification_status: str = "unverified"
+    novelty: str = "new"
+    verification_reasons: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

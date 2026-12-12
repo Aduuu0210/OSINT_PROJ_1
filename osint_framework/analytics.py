@@ -256,8 +256,17 @@ class EntityExtractor:
         all_entities: List[ExtractedEntity] = []
         seen: Set[Tuple[str, str]] = set()
         for r in results:
+            # Some providers attach extracted page/document text or metadata;
+            # consume it when present, but never require it for a valid record.
+            document_text = ""
+            if isinstance(r.raw, dict):
+                for text_key in ("document_text", "extracted_text", "text_content"):
+                    candidate = r.raw.get(text_key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        document_text = candidate[:20000]
+                        break
             blob = " ".join(
-                x for x in [r.title, r.snippet, r.link, r.phone, r.address] if x
+                x for x in [r.title, r.snippet, r.link, r.phone, r.address, document_text] if x
             )
             # Also harvest structured fields directly
             if r.phone:
@@ -268,6 +277,48 @@ class EntityExtractor:
                     continue
                 seen.add(key)
                 all_entities.append(ent)
+
+            # Normalize useful mapped pivots from structured result metadata.
+            extras: List[Tuple[str, str, float, str]] = []
+            host = _host_of(r.link)
+            if host:
+                extras.append(("domain", host, 0.95, host))
+            if r.address:
+                extras.append(("location", r.address.strip(), 0.85, r.address.strip()))
+            if r.latitude is not None and r.longitude is not None:
+                coords = f"{r.latitude:.6f}, {r.longitude:.6f}"
+                extras.append(("coordinates", coords, 0.98, coords))
+            if r.date:
+                extras.append(("date", r.date.strip(), 0.85, r.date.strip()))
+            # Preserve explicitly published metadata supplied by the provider,
+            # including EXIF-like GPS/date/location fields when available.
+            def _metadata_pairs(value: Any, prefix: str = "") -> Iterable[Tuple[str, str]]:
+                if isinstance(value, dict):
+                    for key, item in value.items():
+                        yield from _metadata_pairs(item, f"{prefix}.{key}" if prefix else str(key))
+                elif isinstance(value, (str, int, float)) and prefix:
+                    yield prefix, str(value)
+            for key, value in _metadata_pairs(r.raw or {}):
+                key_lower = key.lower()
+                if any(token in key_lower for token in ("gps", "latitude", "longitude", "coordinates")):
+                    if re.search(r"-?\d{1,3}\.\d{3,}", value):
+                        extras.append(("metadata_location", value, 0.85, key))
+                elif any(token in key_lower for token in ("location", "address", "city", "region", "country", "locality")):
+                    if value.strip() and len(value) <= 180:
+                        extras.append(("location_clue", value.strip(), 0.75, key))
+                elif any(token in key_lower for token in ("date", "timestamp", "created", "modified")):
+                    if value.strip() and len(value) <= 60:
+                        extras.append(("document_date", value.strip(), 0.75, key))
+            ext = (urlparse(r.link).path.lower().rsplit(".", 1)[-1]
+                   if "." in urlparse(r.link).path else "")
+            if ext in {"pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "ppt", "pptx"}:
+                extras.append(("public_document", ext.upper(), 0.95, ext.upper()))
+            for etype, value, confidence, context in extras:
+                key = (etype, value.lower())
+                if key not in seen:
+                    seen.add(key)
+                    all_entities.append(ExtractedEntity(entity_type=etype, value=value,
+                        context=context, source_link=r.link, confidence=confidence))
 
             # Social URLs from the link itself
             for platform, pattern in SOCIAL_URL_PATTERNS:
@@ -491,11 +542,19 @@ def analyze_report(report: InvestigationReport) -> InvestigationReport:
     exclude = {report.target}
     extractor = EntityExtractor(exclude_values=exclude)
     results = report.deduplicated_results()
-    entities = extractor.extract_from_results(results)
+    eligible = [r for r in results if r.verification_status in {"verified", "probable"}]
+    # Preserve behavior for callers constructing reports directly without the
+    # verification stage; the orchestrator always annotates before this point.
+    if results and not any(r.verification_status != "unverified" for r in results):
+        eligible = results
+    report.metadata["low_confidence_hits"] = sum(
+        1 for r in results if r.verification_status in {"low_confidence", "filtered_false_positive"}
+    )
+    entities = extractor.extract_from_results(eligible)
     report.entities = entities
 
     scorer = ThreatScorer()
-    report.threat = scorer.score(results, entities, target=report.target)
+    report.threat = scorer.score(eligible, entities, target=report.target)
     return report
 
 

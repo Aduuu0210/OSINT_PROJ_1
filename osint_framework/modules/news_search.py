@@ -75,6 +75,7 @@ class NewsSearchModule:
         batch = self.client.batch_search(param_list, progress_callback=_cb)
 
         for params, data, err in batch:
+            err = err or (data.get("_local_error") if isinstance(data, dict) else None)
             query = str(params.get("q") or "")
             t0 = time.monotonic()
 
@@ -82,7 +83,7 @@ class NewsSearchModule:
                 attempted.append(
                     AttemptedQuery(
                         module=self.name,
-                        engine=self.engine,
+                        engine=str(data.get("_provider") or self.engine),
                         query=query,
                         status="error",
                         error_message=str(err),
@@ -92,12 +93,17 @@ class NewsSearchModule:
 
             raw_items = self.client.extract_items(data, keys=["news_results", "organic_results"])
             valid = filter_valid_hits(target, raw_items)
+            if logger.isEnabledFor(logging.DEBUG):
+                for item in raw_items:
+                    if item not in valid:
+                        logger.debug("Filtered news candidate title=%r url=%r: exact target identity absent",
+                                     item.get("title"), item.get("link") or item.get("url"))
 
             for i, item in enumerate(valid, start=1):
                 results.append(
                     OSINTResult.from_serpapi(
                         item,
-                        engine=self.engine,
+                        engine=str(data.get("_provider") or self.engine),
                         query=query,
                         module=self.name,
                         position=i,
@@ -108,7 +114,7 @@ class NewsSearchModule:
             attempted.append(
                 AttemptedQuery(
                     module=self.name,
-                    engine=self.engine,
+                    engine=str(data.get("_provider") or self.engine),
                     query=query,
                     status="empty" if no_results else "ok",
                     result_count=len(raw_items),

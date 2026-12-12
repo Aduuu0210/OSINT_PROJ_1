@@ -1,15 +1,11 @@
-# OSINT Framework — SerpApi Powered
+# OSINT Framework — Multi-provider public-source investigation
 
-Next-generation **Open Source Intelligence** toolkit for identifying scammers and
-persons of interest. Search is routed through the [SerpApi](https://serpapi.com/)
-ecosystem (Google, Google News, Google Maps, Google Lens); breach-exposure
-checking is routed through [Have I Been Pwned](https://haveibeenpwned.com/).
-
-Give it an email, phone number, name, username or photo. It searches four Google
-engines, throws away anything that doesn't actually mention your target, extracts
-the emails/phones/crypto wallets it finds, optionally confirms known data-breach
-exposure against HIBP, scores the exposure 0–100, and writes JSON / CSV / TXT /
-STIX 2.1 reports plus a network graph and a map.
+A lawful OSINT research toolkit for authorized investigations. SerpApi is
+optional: `auto` mode uses it when configured and falls back to public local
+search otherwise. Results are conservative leads—not proof—and require manual
+source review. The project extracts identifiers, dates and location clues,
+compares hits with a local prior-hit history, and exports JSON / CSV / TXT /
+STIX 2.1 reports plus optional visualizations.
 
 Two independent signals, deliberately kept apart: **Google dorking** tells you
 what is *publicly indexed* about a target; **HIBP** answers the narrower,
@@ -40,7 +36,7 @@ stronger question *"does this exact account appear in a known breach?"*
 | Requirement | Notes |
 |---|---|
 | **Python 3.11+** | Verified on 3.11.2. Check with `python --version`. |
-| **A SerpApi key** | Free tier available at <https://serpapi.com/> → *Dashboard → API Key*. No credit card needed for the free plan. |
+| **SerpApi key (optional)** | Optional acceleration/vertical provider. Without it, local public search is attempted. |
 | **~500 MB disk** | For the virtualenv and generated reports. |
 
 You do **not** need a key to install the project or run the verification suite
@@ -80,22 +76,14 @@ pip install -r requirements.txt
 `requirements.txt` is pinned with major-version ceilings, so a fresh install
 reproduces the environment this code was verified against.
 
-### 3. Set your API key
+### 3. (Optional) Configure SerpApi
+
+For SerpApi-first collection, install an optional transport (`pip install 'serpapi>=1.1.1,<2'` or `pip install 'google-search-results>=2.4.2,<3'`) and set `SERPAPI_API_KEY` (aliases `SERPAPI_KEY` / `SERP_API_KEY`). A missing key does not stop a run; `auto` uses the local DuckDuckGo HTML search adapter. Public search may be unavailable or rate-limited, in which case the report marks coverage incomplete instead of claiming a clean result.
 
 ```bash
-# Linux / macOS / WSL
-export SERPAPI_API_KEY="your_key_here"
-
-# Windows PowerShell
-$env:SERPAPI_API_KEY = "your_key_here"
-
-# Windows cmd.exe
-set SERPAPI_API_KEY=your_key_here
+export SERPAPI_API_KEY="your_key_here"   # optional
+python -m osint_framework.main --help
 ```
-
-Get the key from <https://serpapi.com/dashboard>. Setting it as an environment
-variable means you never have to type it again — the CLI and the dashboard both
-read it automatically.
 
 #### Optional: a Have I Been Pwned key
 
@@ -167,7 +155,7 @@ after bumping a dependency in `requirements.txt`.
 
 `./run_ui.sh`, then in the sidebar:
 
-1. **SerpApi API Key** — pre-filled from `SERPAPI_API_KEY` if you set it
+1. **SerpApi API Key (optional)** — pre-filled from `SERPAPI_API_KEY` if set; otherwise local search is used
 2. **Target** — e.g. `suspect@example.com`
 3. **Modules** — leave Web / News / Maps on; enable **Lens** only with an image URL
 4. Click **🚀 Run Investigation**
@@ -209,26 +197,44 @@ A successful run ends with a summary block:
 ================================================================
 ```
 
-### How many API credits does a run use?
+### Provider usage
 
-One SerpApi credit per query. The count depends on the target *type*, because
-each type generates a different query set. Measured values:
-
-| Modules | Email target | Phone target | Name target |
-|---|---|---|---|
-| `web` | 18 | 18 | 16 |
-| `web,news` | 23 | 21 | 19 |
-| `web,news,maps` | 25 | 24 | 22 |
-| `web,news,maps,lens` | 26 | 23 | 21 |
-
-So a typical three-module run costs **~22–25 credits**. The free SerpApi tier is
-100 searches/month — roughly four investigations — so budget accordingly.
-
-The exact count for your run is printed as `api_calls` in the log and recorded in
-`report.metadata["api_calls"]`; every individual query is listed in the
-**Queries** tab.
+Local search uses no SerpApi quota. `report.metadata["api_calls"]` counts actual
+SerpApi requests only; every attempted query and its provider/status is listed
+in the **Queries** tab. News/Maps/Lens vertical results are provider-dependent;
+use a configured SerpApi key when those specialized indexes are required.
 
 ---
+
+## Provider order, scan depth, verification and reporting
+
+CLI example:
+
+```bash
+python -m osint_framework.main -t "analyst@example.net" --depth quick --search-mode auto
+```
+
+`--search-mode` accepts `auto`, `serpapi_first`, `local_first`, or `local_only`;
+SerpApi failures fall back to local search. `--depth` accepts `quick` (small
+query set), `standard` (default), or `deep` (additional filetype/document
+queries plus bounded pagination). The Streamlit sidebar exposes the same
+controls. Local scanning uses a bounded request timeout and the configured
+worker cap. Environment options: `OSINT_SEARCH_MODE` and `OSINT_HISTORY_DIR`.
+
+Hits receive a confidence score, verification status and `new` /
+`seen_previously` marker. Search-engine results are never labeled verified;
+only an exact HIBP account match receives that status. Prior-hit history stores
+hashed fingerprints (not raw target labels) under `osint_framework/reports/hit_history/`
+by default. Set `OSINT_HISTORY_DIR` to relocate it. Use `verification_reasons`
+and source links to review why a candidate was kept. Exact account/phone/name
+matching is deliberately more conservative to avoid homonym noise.
+
+The sidebar's **Reporting & Law Enforcement Resources** expander and generated
+TXT/JSON reports include official links for India (cybercrime.gov.in and 1930),
+FBI IC3/tips, CIA contact, INTERPOL guidance, UK Action Fraud, Canada and
+Australia. For immediate danger, contact local emergency services. Preserve
+original URLs, timestamps and context; do not treat a search result as an
+accusation or substitute for a law-enforcement report.
 
 ## Have I Been Pwned module
 
@@ -334,9 +340,9 @@ the whole report is marked incomplete and the CLI exits `3`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `SerpApi API key is required` | No key set | Set `SERPAPI_API_KEY`, or paste the key into the sidebar. Get one at <https://serpapi.com/dashboard>. |
+| Local results unavailable / report is incomplete | Public search endpoint unavailable or network blocked | Check connectivity; optionally configure SerpApi. Review the query audit; never interpret a failed collection as a clean result. |
 | `ModuleNotFoundError: osint_framework` | Not in the repo root | `cd` to the folder containing `osint_framework/`, then `export PYTHONPATH="$(pwd):$PYTHONPATH"` and relaunch. |
-| Report says **INCOMPLETE INVESTIGATION** | Invalid/expired key, exhausted quota, or network failure | Read the printed error. Check the key at <https://serpapi.com/dashboard>, confirm you have credits left, then re-run. **Do not treat the report as clean.** |
+| Report says **INCOMPLETE INVESTIGATION** | All providers failed or a requested module could not run | Read the query audit. Check connectivity/provider configuration and re-run; **do not treat the report as clean.** |
 | `HITS: 0` but all queries `ok` | Anti-false-positive filter discarded everything | Expected when the target has little public footprint. Check the **Queries** tab, then try a broader target type or a different module set. |
 | `ModuleNotFoundError` for `streamlit` / `pyvis` / etc. | Dependencies not installed in the active env | Confirm the venv is active (`which python`), then `pip install -r requirements.txt`. |
 | Browser doesn't open automatically | Normal on WSL and headless servers | Open **http://localhost:8501** manually. |
@@ -366,8 +372,8 @@ python scripts/smoke_test.py            # full offline check
 |---|---|
 | `0` | Investigation completed; every query succeeded |
 | `1` | Unhandled failure during the run |
-| `2` | Usage error (no target, or no API key) |
-| `3` | **Report is incomplete** — one or more queries failed (invalid/expired key, exhausted quota, network). Never treat this run as a clean result. |
+| `2` | Usage error (no target) |
+| `3` | **Report is incomplete** — one or more requested searches/checks failed. Never treat this run as a clean result. |
 
 Use these in scripts and CI: a non-zero exit always means the run needs attention.
 
@@ -375,10 +381,9 @@ Use these in scripts and CI: a non-zero exit always means the run needs attentio
 
 ## Incomplete-collection guard
 
-A threat score of `0` only means "nothing incriminating found" **if the searches
-actually ran**. When queries fail — an invalid or expired API key, an exhausted
-quota, a network drop — the framework refuses to present the run as a clean
-assessment, because that is a false negative an analyst would act on.
+A threat score of `0` only means "no elevated indicators surfaced" **if the
+requested searches actually ran**. When every available provider or an enabled
+module fails, the framework refuses to present the run as a clean assessment.
 
 When any query errors:
 
@@ -412,7 +417,9 @@ OSINT_PROJ_1/
     ├── __init__.py
     ├── main.py              # CLI entry point + investigation orchestrator
     ├── app.py               # Streamlit dashboard
-    ├── serpapi_client.py    # SerpApi client + concurrency + backoff
+    ├── serpapi_client.py    # provider dispatcher, local fallback + SerpApi backoff
+    ├── verification.py     # prior-hit history + confidence/novelty scoring
+    ├── reporting_resources.py # official escalation directory
     ├── hibp_client.py       # Have I Been Pwned client (typed errors, rate limit)
     ├── models.py            # Data classes + is_valid_hit anti-FP filter
     ├── analytics.py         # NER + threat scoring
@@ -433,7 +440,9 @@ OSINT_PROJ_1/
 |---|---|---|
 | `-t / --target` | — | Email, phone, name, username, URL |
 | `--image-url` | — | Google Lens reverse-image input |
-| `--api-key` | `$SERPAPI_API_KEY` | SerpApi key, if not set in the environment |
+| `--api-key` | `$SERPAPI_API_KEY` | Optional SerpApi key |
+| `--search-mode` | `auto` | `auto`, `serpapi_first`, `local_first`, `local_only` |
+| `--depth` | `standard` | Local/web dork budget: `quick`, `standard`, `deep` |
 | `--modules` | `web,news,maps` | Any of `web`, `news`, `maps`, `lens`, `hibp` |
 | `--hibp-api-key` | `$HIBP_API_KEY` | Have I Been Pwned key; needed only for `--modules hibp` |
 | `--target-type` | `auto` | Force `email`/`phone`/`name`/`username`/`image`/`address`/`url` |
@@ -447,11 +456,14 @@ OSINT_PROJ_1/
 
 ### Anti-false-positive contract
 
-Every SerpApi organic / news / maps / lens row is discarded unless
-`models.is_valid_hit(target, result_dict)` confirms the target string
-(case-insensitive, with phone/email variants) appears in the title,
-snippet, URL, address, or phone fields. This is non-negotiable and is the main
-reason a run can legitimately return zero hits.
+Search candidates pass a conservative, type-aware identity gate. Full email
+addresses must match (local-part/domain-only hits are rejected); phone targets
+are normalized; names and handles must match at token/phrase boundaries. A
+second stage deduplicates normalized URLs/content, flags SEO/parked-domain noise,
+assigns confidence and verification status, and marks candidates as new or
+previously seen. Search evidence remains a lead; routine search results are not
+labeled verified, and low-confidence records do not drive entity pivots or risk
+scoring. Enable `-v` for candidate filter/verification reasons.
 
 HIBP rows go through the same gate. Their lookups are keyed by the exact account
 and the account is embedded in every snippet, so a well-formed response always
@@ -539,10 +551,11 @@ Then add a check to `scripts/smoke_test.py` and make sure
 
 ## Disclaimer
 
-This framework only queries **public** indexes via SerpApi. It is intended for
-legitimate security research, fraud investigation, and defensive OSINT. Always
-corroborate findings before operational, legal, or HR action. Respect applicable
-laws and SerpApi's terms of service.
+This framework queries public indexes through an optional SerpApi provider and a
+local public-search fallback. It is intended for authorized security research,
+fraud reporting and defensive OSINT. Search output is not proof; corroborate
+findings and preserve source evidence before escalation. Respect applicable laws,
+source terms of service and privacy obligations.
 
 ---
 

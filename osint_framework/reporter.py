@@ -105,12 +105,18 @@ def export_csv(
         "rating",
         "date",
         "timestamp",
+        "confidence",
+        "verification_status",
+        "novelty",
+        "verification_reasons",
     ]
     with open(out, "w", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         for r in rows:
-            writer.writerow(r.to_dict())
+            row = r.to_dict()
+            row["verification_reasons"] = "; ".join(r.verification_reasons)
+            writer.writerow(row)
     logger.info("Wrote CSV report → %s", out)
     return str(out)
 
@@ -193,6 +199,11 @@ def export_txt(
             lines.append(f"\n [{mod}] — {len(items)} hit(s)")
             for r in items[:25]:
                 lines.append(f"   - {r.title or '(no title)'}")
+                lines.append(
+                    f"     Verification: {r.verification_status} | confidence={r.confidence:.2f} | {r.novelty}"
+                )
+                if r.verification_reasons:
+                    lines.append(f"     Why        : {'; '.join(r.verification_reasons)}")
                 if r.link:
                     lines.append(f"     URL     : {r.link}")
                 if r.snippet:
@@ -265,14 +276,20 @@ def export_txt(
             f"kept={q.filtered_count} :: {q.query}"
         )
 
+    lines += ["", "─" * 78, " REPORTING & LAW ENFORCEMENT RESOURCES", "─" * 78]
+    for entry in report.metadata.get("reporting_resources", []):
+        lines.append(f" {entry['scope']} — {entry['agency']}: {entry['purpose']}")
+        lines.append(f"   {entry['url']} | {entry['contact']}")
+
     lines += [
         "",
         "─" * 78,
         " DISCLAIMER",
         "─" * 78,
-        " This report is generated exclusively from open-source intelligence via",
-        " SerpApi vertical engines. Findings are only as complete as public indexes.",
-        " Always corroborate before taking operational, legal, or HR action.",
+        " This report uses public search indexes and optional provider fallbacks.",
+        " Search results are leads, not proof; confidence labels are heuristic.",
+        " Preserve source evidence and corroborate before any operational/legal action.",
+        " For emergencies, contact the appropriate local law-enforcement agency.",
         "",
         " END OF REPORT",
         "",

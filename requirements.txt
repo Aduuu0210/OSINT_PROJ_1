@@ -3,9 +3,10 @@
 # fresh `pip install -r requirements.txt` cannot silently pull a breaking
 # upgrade. Bump a ceiling deliberately, then re-run the checks in README.
 
-# --- SerpApi transports (either satisfies serpapi_client._import_serpapi) ---
-serpapi>=1.1.1,<2
-google-search-results>=2.4.2,<3
+# --- Optional SerpApi transport ---
+# Install either package only when SERPAPI_API_KEY/SerpApi mode is desired:
+#   pip install 'serpapi>=1.1.1,<2'
+#   pip install 'google-search-results>=2.4.2,<3'
 
 # --- UI ---
 streamlit>=1.64.0,<2

@@ -1,7 +1,7 @@
-"""
-Core SerpApi client with concurrency, rate-limit backoff, and graceful empty handling.
+"""Provider dispatcher with concurrency, SerpApi backoff, and local public-search fallback.
 
-All external intelligence MUST flow through this module. No other API vendors.
+External search flows through this adapter so provider selection and error
+handling remain consistent across investigation modules.
 """
 
 from __future__ import annotations
@@ -12,7 +12,10 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from html.parser import HTMLParser
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse, urlencode, parse_qs, urljoin
+from urllib.request import Request, urlopen
 
 logger = logging.getLogger("osint.serpapi")
 
@@ -35,6 +38,49 @@ class SerpApiError(Exception):
     """Raised for non-recoverable SerpApi failures (auth, billing, etc.)."""
 
 
+class _DuckDuckGoParser(HTMLParser):
+    """Extract standard result cards from DuckDuckGo's public HTML endpoint."""
+    def __init__(self) -> None:
+        super().__init__()
+        self.items: List[Dict[str, str]] = []
+        self._current: Optional[Dict[str, str]] = None
+        self._capture = ""
+        self._depth = 0
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        attrs = dict(attrs)
+        cls = attrs.get("class", "")
+        if tag == "div" and self._current is not None:
+            self._depth += 1
+        if tag == "div" and "result" in cls.split() and "result__" not in cls and self._current is None:
+            self._current = {"title": "", "link": "", "snippet": ""}
+            self._depth = 1
+        elif self._current is not None and tag == "a" and "result__a" in cls.split():
+            href = urljoin("https://html.duckduckgo.com", attrs.get("href", "") or "")
+            redirect = parse_qs(urlparse(href).query).get("uddg", [])
+            self._current["link"] = redirect[0] if redirect else href
+            self._capture = "title"
+        elif self._current is not None and "result__snippet" in cls.split():
+            self._capture = "snippet"
+
+    def handle_data(self, data: str) -> None:
+        if self._current is not None and self._capture:
+            self._current[self._capture] += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._capture == "title" and tag == "a":
+            self._capture = ""
+        elif self._capture == "snippet" and tag in {"a", "div"}:
+            self._capture = ""
+        if tag == "div" and self._current is not None:
+            self._depth -= 1
+            if self._depth <= 0:
+                if self._current.get("link") and self._current.get("title"):
+                    self._current["source"] = urlparse(self._current["link"]).netloc
+                    self.items.append(self._current)
+                self._current = None
+
+
 class SerpApiClient:
     """
     Thread-safe SerpApi wrapper.
@@ -51,26 +97,32 @@ class SerpApiClient:
         max_workers: int = DEFAULT_MAX_WORKERS,
         max_retries: int = DEFAULT_MAX_RETRIES,
         base_backoff: float = DEFAULT_BASE_BACKOFF,
+        search_mode: Optional[str] = None,
+        local_timeout: float = 8.0,
     ) -> None:
         self.api_key = (
             api_key
             or os.environ.get("SERPAPI_API_KEY")
+            or os.environ.get("SERPAPI_KEY")
             or os.environ.get("SERP_API_KEY")
             or ""
         )
         self.max_workers = max(1, int(max_workers))
         self.max_retries = max(0, int(max_retries))
         self.base_backoff = float(base_backoff)
+        self.search_mode = (search_mode or os.environ.get("OSINT_SEARCH_MODE", "auto")).lower()
+        if self.search_mode not in {"auto", "serpapi_first", "local_first", "local_only"}:
+            self.search_mode = "auto"
+        self.local_timeout = max(2.0, float(local_timeout))
         self._lock = threading.Lock()
         self._call_count = 0
+        self._local_call_count = 0
         self._last_call_ts = 0.0
         # Soft client-side pacing (SerpApi free tier is rate-limited)
         self.min_interval = 0.15  # seconds between outgoing calls per process
 
         if not self.api_key:
-            logger.warning(
-                "No SerpApi key configured. Set SERPAPI_API_KEY or pass api_key=..."
-            )
+            logger.info("No SerpApi key configured; public local search will be used.")
 
     # ------------------------------------------------------------------
     # Internals
@@ -112,6 +164,52 @@ class SerpApiClient:
     # ------------------------------------------------------------------
 
     def search(
+        self,
+        params: Dict[str, Any],
+        *,
+        result_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Dispatch to configured provider; SerpApi failures transparently fall back."""
+        mode = self.search_mode
+        if mode in {"local_first", "local_only"}:
+            local = self._search_local(params)
+            if local.get("organic_results") or mode == "local_only":
+                return local
+            try:
+                return self._search_serpapi(params, result_key=result_key)
+            except SerpApiError as exc:
+                logger.warning("Both local and SerpApi search failed: %s", exc)
+                return local
+        if self.api_key:
+            try:
+                return self._search_serpapi(params, result_key=result_key)
+            except SerpApiError as exc:
+                logger.warning("SerpApi unavailable; falling back to local search: %s", exc)
+        return self._search_local(params)
+
+    def _search_local(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Use DuckDuckGo's public HTML results without a vendor API key."""
+        with self._lock:
+            self._local_call_count += 1
+        query = str(params.get("q") or "").strip()
+        if not query:
+            message = "Local search provider does not support reverse-image/Lens lookups."
+            return {"organic_results": [], "_provider": "duckduckgo_html", "_local_error": message}
+        parser = _DuckDuckGoParser()
+        try:
+            form = urlencode({"q": query, "s": str(params.get("start", "0"))}).encode("utf-8")
+            request = Request("https://html.duckduckgo.com/html/", data=form,
+                              headers={"User-Agent": "Mozilla/5.0 (compatible; OSINTResearch/1.0)"})
+            with urlopen(request, timeout=self.local_timeout) as response:
+                html = response.read(2_000_000).decode("utf-8", "replace")
+            parser.feed(html)
+            items = parser.items[:max(1, min(int(params.get("num", 10) or 10), 20))]
+            return {"organic_results": items, "_provider": "duckduckgo_html"}
+        except Exception as exc:
+            logger.info("Local public search unavailable: %s", exc)
+            return {"organic_results": [], "_provider": "duckduckgo_html", "_local_error": str(exc)}
+
+    def _search_serpapi(
         self,
         params: Dict[str, Any],
         *,
@@ -340,3 +438,9 @@ class SerpApiClient:
     def call_count(self) -> int:
         with self._lock:
             return self._call_count
+
+    @property
+    def local_call_count(self) -> int:
+        """Number of local public-search requests made by this client."""
+        with self._lock:
+            return self._local_call_count
